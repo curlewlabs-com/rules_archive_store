@@ -336,6 +336,24 @@ def archive_tree(ctx, name, units, links, writable = False, executables = []):
         path = mount,
     )
 
+def _tree_launcher_inputs(ctx, units, links, executables):
+    manifest = ctx.actions.declare_file(ctx.label.name + ".tree")
+    archives = _tree_manifest(ctx, manifest, "tree", units, links, executables, lambda file: file.short_path)
+    bun = ctx.attr._archive_tree_test_bun
+    bun_executable = bun[DefaultInfo].files_to_run.executable
+    helper = ctx.file._archive_tree
+    for path in [bun_executable.short_path, helper.short_path, manifest.short_path]:
+        # The launchers quote each path in single quotes.
+        if "'" in path:
+            fail("an archive tree launcher cannot launch a path holding a single quote: " + path)
+    return struct(
+        bun = bun,
+        bun_executable = bun_executable,
+        helper = helper,
+        manifest = manifest,
+        files = [helper, ctx.file._archive_tree_manifest, manifest] + archives,
+    )
+
 def archive_tree_test_launcher(ctx, units, links, test, data = [], env = {}, executables = []):
     """Launches `test` with a linked tree mounted at `$ARCHIVE_MOUNT_ROOT/tree`.
 
@@ -355,26 +373,20 @@ def archive_tree_test_launcher(ctx, units, links, test, data = [], env = {}, exe
       test carries, and whose `environment` is `env` expanded.
     """
     executable = test[DefaultInfo].files_to_run.executable
-    manifest = ctx.actions.declare_file(ctx.label.name + ".tree")
-    archives = _tree_manifest(ctx, manifest, "tree", units, links, executables, lambda file: file.short_path)
-    bun = ctx.attr._archive_tree_test_bun[DefaultInfo].files_to_run.executable
-    helper = ctx.file._archive_tree
-    for path in [bun.short_path, helper.short_path, manifest.short_path, executable.short_path]:
-        # The launcher quotes each path in single quotes.
-        if "'" in path:
-            fail("an archive tree launcher cannot launch a path holding a single quote: " + path)
+    tree_inputs = _tree_launcher_inputs(ctx, units, links, executables)
+    if "'" in executable.short_path:
+        fail("an archive tree launcher cannot launch a path holding a single quote: " + executable.short_path)
 
     # The tree is mounted under the test's own temporary directory, which the
     # helper names to the test in ARCHIVE_MOUNT_ROOT, and the helper execs the
     # test, so its holds last exactly as long as the test does.
     script = "#!/bin/sh\n" + _TEST_STARTED + "exec '{bun}' --no-install '{helper}' --root \"${{TEST_TMPDIR:?}}/archive-trees\" '{manifest}' -- '{test}' \"$@\"\n".format(
-        bun = bun.short_path,
-        helper = helper.short_path,
-        manifest = manifest.short_path,
+        bun = tree_inputs.bun_executable.short_path,
+        helper = tree_inputs.helper.short_path,
+        manifest = tree_inputs.manifest.short_path,
         test = executable.short_path,
     )
-    launched = struct(files = [helper, ctx.file._archive_tree_manifest, manifest] + archives)
-    return _launch(ctx, launched, test, script, [ctx.attr._archive_tree_test_bun] + data, env)
+    return _launch(ctx, tree_inputs, test, script, [tree_inputs.bun] + data, env)
 
 def archive_tree_run_launcher(ctx, units, links, binary, data = [], env = {}, executables = []):
     """Launches `binary` under `bazel run` with a linked tree mounted at `$ARCHIVE_MOUNT_ROOT/tree`.
@@ -395,14 +407,9 @@ def archive_tree_run_launcher(ctx, units, links, binary, data = [], env = {}, ex
       the rule carries, and whose `environment` is `env` expanded.
     """
     executable = binary[DefaultInfo].files_to_run.executable
-    manifest = ctx.actions.declare_file(ctx.label.name + ".tree")
-    archives = _tree_manifest(ctx, manifest, "tree", units, links, executables, lambda file: file.short_path)
-    bun = ctx.attr._archive_tree_test_bun[DefaultInfo].files_to_run.executable
-    helper = ctx.file._archive_tree
-    for path in [bun.short_path, helper.short_path, manifest.short_path, executable.short_path]:
-        # The launcher quotes each path in single quotes.
-        if "'" in path:
-            fail("an archive tree launcher cannot launch a path holding a single quote: " + path)
+    tree_inputs = _tree_launcher_inputs(ctx, units, links, executables)
+    if "'" in executable.short_path:
+        fail("an archive tree launcher cannot launch a path holding a single quote: " + executable.short_path)
 
     # As archive_run_launcher's: the launcher makes the mount root `bazel run`
     # does not give and removes it once the helper returns. The root holds only
@@ -424,13 +431,12 @@ trap 'exit 143' TERM
 "$PWD/"'{bun}' --no-install '{helper}' --root "$root" '{manifest}' -- '{binary}' "$@" && status=0 || status=$?
 exit "$status"
 """.format(
-        bun = bun.short_path,
-        helper = helper.short_path,
-        manifest = manifest.short_path,
+        bun = tree_inputs.bun_executable.short_path,
+        helper = tree_inputs.helper.short_path,
+        manifest = tree_inputs.manifest.short_path,
         binary = executable.short_path,
     )
-    launched = struct(files = [helper, ctx.file._archive_tree_manifest, manifest] + archives)
-    return _launch(ctx, launched, binary, script, [ctx.attr._archive_tree_test_bun] + data, env)
+    return _launch(ctx, tree_inputs, binary, script, [tree_inputs.bun] + data, env)
 
 def _runfiles_manifest(ctx, mounts, executable):
     """The manifest naming `mounts` by runfiles path, with the files it reads.
@@ -515,28 +521,22 @@ def archive_test_launcher(ctx, mounts, test, data = [], env = {}, tree = None):
             fail("an archive launcher cannot link a path holding a single quote: " + tree.directory)
         then = """/bin/sh -c 'ln -s "$PWD/$1" "$ARCHIVE_MOUNT_ROOT/tree" && shift && exec "$@"' sh '{directory}' """.format(directory = tree.directory)
     elif tree != None:
-        manifest = ctx.actions.declare_file(ctx.label.name + ".tree")
-        archives = _tree_manifest(ctx, manifest, "tree", tree.units, tree.links, tree.executables, lambda file: file.short_path)
-        bun = ctx.attr._archive_tree_test_bun[DefaultInfo].files_to_run.executable
-        helper = ctx.file._archive_tree
-        for path in [bun.short_path, helper.short_path, manifest.short_path]:
-            if "'" in path:
-                fail("an archive tree launcher cannot launch a path holding a single quote: " + path)
+        tree_inputs = _tree_launcher_inputs(ctx, tree.units, tree.links, tree.executables)
 
         # Bun's wrapper finds its runfiles from a $0 that holds a directory.
         # The root is the mount helper's own: this launcher expands it before
         # that helper sets ARCHIVE_MOUNT_ROOT.
         then = """"$PWD/"'{bun}' --no-install '{helper}' --root "${{TEST_TMPDIR:?}}/archive-mounts" '{manifest}' -- """.format(
-            bun = bun.short_path,
-            helper = helper.short_path,
-            manifest = manifest.short_path,
+            bun = tree_inputs.bun_executable.short_path,
+            helper = tree_inputs.helper.short_path,
+            manifest = tree_inputs.manifest.short_path,
         )
         launched = struct(
             helper = launched.helper,
             manifest = launched.manifest,
-            files = launched.files + [helper, ctx.file._archive_tree_manifest, manifest] + archives,
+            files = launched.files + tree_inputs.files,
         )
-        data = data + [ctx.attr._archive_tree_test_bun]
+        data = data + [tree_inputs.bun]
 
     # The mounts go under the test's own temporary directory, which the helper
     # names to the test in ARCHIVE_MOUNT_ROOT, and the helper execs the test,
