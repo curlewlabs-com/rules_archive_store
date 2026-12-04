@@ -103,7 +103,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: tsc --noEmit
         run: bun run typecheck
-      - uses: curlewlabs-com/ci-baseline/typed@bf61951553d16503937378ef153eed9969cfc761 # v0.3.13
+      - uses: curlewlabs-com/ci-baseline/typed@5e34bda16ec94932181de010d1989576bc13ac2f # v0.3.14
 
   baseline:
     # The checks every Curlew Labs repository runs, in one place:
@@ -114,7 +114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: curlewlabs-com/ci-baseline@bf61951553d16503937378ef153eed9969cfc761 # v0.3.13
+      - uses: curlewlabs-com/ci-baseline@5e34bda16ec94932181de010d1989576bc13ac2f # v0.3.14
 
   conclusion:
     needs: [integration-test, lint, typecheck, baseline]
