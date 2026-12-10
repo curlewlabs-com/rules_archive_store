@@ -3,7 +3,7 @@
 # dependency: the rules run on the standard library of the Python that
 # rules_python registers.
 ast-serialize==0.13.1
-librt==0.16.0
+librt==0.17.0
 mypy==2.4.1
 mypy-extensions==1.2.0
 pathspec==1.1.1
