@@ -510,9 +510,17 @@ class ArchiveTreeTest(unittest.TestCase):
         source_gid = next((gid for gid in os.getgroups() if gid != inherited_gid), None)
         if source_gid is not None and os.geteuid() != 0:
             os.chown(directory, -1, source_gid)
+        attribute_name = "org.example.archive-fixture"
+        attribute_value = "linked tree directory"
+        subprocess.run(
+            ["/usr/bin/xattr", "-w", attribute_name, attribute_value, str(directory)],
+            check=True,
+            timeout=INFINITE,
+        )
         directory.chmod(0o555)
+        accessed_ns = int(_NOW) * 1_000_000_000 + 212_345_679
         modified_ns = int(_NOW) * 1_000_000_000 + 125_000_129
-        os.utime(directory, ns=(modified_ns, modified_ns))
+        os.utime(directory, ns=(accessed_ns, modified_ns))
         destination = self.root / "result"
         completed = subprocess.run(
             [
@@ -534,17 +542,24 @@ class ArchiveTreeTest(unittest.TestCase):
             timeout=INFINITE,
         )
         self.assertEqual(completed.stderr, b"")
+        restored_directory = destination / "nested"
+        restored = restored_directory.stat()
         self.assertEqual((destination / "entry").readlink(), Path("nested/index.js"))
         self.assertEqual((destination / "entry").read_bytes(), b"test")
         self.assertNotEqual(
             (source / "nested/index.js").stat().st_ino,
             (destination / "nested/index.js").stat().st_ino,
         )
-        restored = (destination / "nested").stat()
         self.assertEqual(restored.st_mode, directory.stat().st_mode)
         if os.geteuid() != 0:
             self.assertEqual(restored.st_gid, inherited_gid)
+        self.assertEqual(restored.st_atime_ns, accessed_ns)
         self.assertEqual(restored.st_mtime_ns, modified_ns)
+        attribute = subprocess.check_output(
+            ["/usr/bin/xattr", "-p", attribute_name, str(restored_directory)],
+            timeout=INFINITE,
+        )
+        self.assertEqual(attribute, attribute_value.encode("ascii") + b"\n")
         self.assertEqual(list(self.root.glob("result.probe.*")), [])
 
     def test_refuses_recovery_if_a_directory_mtime_does_not_survive(self) -> None:
