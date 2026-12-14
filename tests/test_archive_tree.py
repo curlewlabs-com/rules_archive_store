@@ -478,6 +478,49 @@ class ArchiveTreeTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"leaves its unit", result.stderr)
 
+    def test_recovers_a_failed_directory_clone_with_real_entry_clones(self) -> None:
+        # The hierarchy can fail while every entry is still cloneable.
+        # Recovery must keep links and directory metadata while filling the
+        # staging directory the caller will publish.
+        source = self.root / "source"
+        directory = source / "nested"
+        directory.mkdir(parents=True)
+        (directory / "index.js").write_bytes(b"test")
+        (source / "entry").symlink_to("nested/index.js")
+        directory.chmod(0o555)
+        os.utime(directory, (_NOW, _NOW))
+        destination = self.root / "result"
+        completed = subprocess.run(
+            [
+                self.bun,
+                "--no-install",
+                "-e",
+                (
+                    'import { recoverDirectoryClone } from "./archive_tree.ts";'
+                    "const result = recoverDirectoryClone("
+                    "process.argv[1], process.argv[2], 2);"
+                    "if (result !== null) throw new Error(result);"
+                ),
+                str(source),
+                str(destination),
+            ],
+            cwd=HELPER.parent,
+            capture_output=True,
+            check=True,
+            timeout=INFINITE,
+        )
+        self.assertEqual(completed.stderr, b"")
+        self.assertEqual((destination / "entry").readlink(), Path("nested/index.js"))
+        self.assertEqual((destination / "entry").read_bytes(), b"test")
+        self.assertNotEqual(
+            (source / "nested/index.js").stat().st_ino,
+            (destination / "nested/index.js").stat().st_ino,
+        )
+        restored = (destination / "nested").stat()
+        self.assertEqual(restored.st_mode, directory.stat().st_mode)
+        self.assertEqual(restored.st_mtime, _NOW)
+        self.assertEqual(list(self.root.glob("result.probe.*")), [])
+
     def test_a_failed_unit_clone_names_what_it_found_and_the_entry_that_fails(
         self,
     ) -> None:

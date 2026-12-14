@@ -12,7 +12,7 @@
 // once per worker instance, keyed by what it holds, and an action that finds
 // it published mounts it with one link and reads no unit. Only on a miss does
 // this process expand the units the store lacks, clone each into a staging
-// tree with one clonefile(2) of its directory, link them, and publish the tree.
+// tree, link them, and publish the tree.
 //
 // MANIFEST is the tree's manifest, whose format, resolution and key
 // archive_tree_manifest.ts owns; a rule writes it with that file's --resolve,
@@ -30,8 +30,8 @@
 // evictor (archive_store_evict.py) holds it to the budget and keeps it while
 // a hold names a live reader. The holds name this process, which execs the
 // command, so they last exactly as long as the action's root process. With
-// --writable the mount is instead one clonefile(2) of the whole tree, made
-// writable, for a command that writes into its tree.
+// --writable the mount is instead a clone of the whole tree, made writable
+// for a command that writes into its tree.
 //
 // This runs under the declared Bun, which a consumer of a linked tree already
 // carries to run its bins, so it adds no runtime to the action; Python would
@@ -65,7 +65,11 @@ const UNPUBLISHED_READS = 3;
 // <sys/errno.h>.
 const LOCK_EX = 2;
 const LOCK_NB = 4;
+const ENOENT = 2;
 const EWOULDBLOCK = 35;
+// A directory clone keeps stat metadata and extended attributes. The entry
+// fallback has already populated directories when it restores their metadata.
+const DIRECTORY_METADATA = (1 << 1) | (1 << 2) | (1 << 18) | (1 << 19);
 // clonefile(2)'s flag for cloning a link itself, from macOS's
 // <sys/clonefile.h>.
 const CLONE_NOFOLLOW = 1;
@@ -173,6 +177,10 @@ function openLibc() {
       args: [FFIType.ptr, FFIType.ptr, FFIType.u32],
       returns: FFIType.i32,
     },
+    copyfile: {
+      args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u32],
+      returns: FFIType.i32,
+    },
     execve: {
       args: [FFIType.ptr, FFIType.ptr, FFIType.ptr],
       returns: FFIType.i32,
@@ -200,23 +208,28 @@ function errno(): number {
   return read.i32(location, 0);
 }
 
-// One clonefile(2) of a whole directory, its files sharing their blocks.
+// The fast path keeps the cost of a published tree miss to a single clone
+// call per unit. Its destination is private to this build or mount.
 function clone(source: string, destination: string): void {
   if (
     system().clonefile(ptr(cString(source)), ptr(cString(destination)), 0) !== 0
   ) {
     const code = errno();
-    fail(
-      `clonefile ${source} -> ${destination} failed with errno ${code}; ${cloneFailure(source, destination)}`,
-    );
+    const message = `clonefile ${source} -> ${destination} failed with errno ${code}`;
+    const failure = recoverDirectoryClone(source, destination, code);
+    if (failure !== null) fail(`${message}; ${failure}`);
+    log(`${message}; recovered by cloning the directory entries`);
   }
 }
 
-// What a failed clone left, read after it failed. A directory's clone returns
-// one errno for its whole hierarchy, which says neither which side of the call
-// was missing nor which entry failed, and a failure seen once may not come
-// back; so the error carries both, read while the failure is fresh.
-function cloneFailure(source: string, destination: string): string {
+// APFS can refuse the hierarchy with ENOENT even when the source and
+// destination parent are present. The entry walk can confirm and recover
+// that case without copying file data or redoing the hierarchy syscall.
+export function recoverDirectoryClone(
+  source: string,
+  destination: string,
+  code: number,
+): string | null {
   const found = [source, path.dirname(destination), destination].map(kind);
   const state = `after it, the source is ${found[0]}, the destination's parent is ${found[1]} and the destination is ${found[2]}`;
   if (
@@ -226,9 +239,30 @@ function cloneFailure(source: string, destination: string): string {
   )
     return state;
   try {
-    return `${state}; ${probe(source, destination)}`;
+    if (code === ENOENT) {
+      // The caller owns this staging destination. Its normal cleanup and the
+      // writable mount's reclaim marker cover a partial clone after a kill.
+      fs.mkdirSync(destination);
+      const failure = cloneEntries(source, destination, "", true);
+      return failure === null ? null : `${state}; ${failure}`;
+    }
+    return `${state}; ${probeEntries(source, destination)}`;
   } catch (error) {
     return `${state}; cloning its entries one at a time failed: ${(error as Error).message}`;
+  }
+}
+
+function probeEntries(source: string, destination: string): string {
+  const scratch = fs.mkdtempSync(`${destination}.probe.`);
+  staged.add(scratch);
+  try {
+    return (
+      cloneEntries(source, scratch, "", false) ??
+      "each of its entries clones alone"
+    );
+  } finally {
+    discard(scratch);
+    staged.delete(scratch);
   }
 }
 
@@ -245,25 +279,11 @@ function kind(at: string): string {
   return info.isFile() ? "a file" : "neither a file nor a directory";
 }
 
-// Clone SOURCE's entries one at a time into a scratch directory beside
-// DESTINATION, which is removed after, for the first entry that fails alone.
-function probe(source: string, destination: string): string {
-  const scratch = fs.mkdtempSync(`${destination}.probe.`);
-  staged.add(scratch);
-  try {
-    return (
-      probeEntries(source, scratch, "") ?? "each of its entries clones alone"
-    );
-  } finally {
-    staged.delete(scratch);
-    discard(scratch);
-  }
-}
-
-function probeEntries(
+function cloneEntries(
   source: string,
   scratch: string,
   at: string,
+  preserveDirectories: boolean,
 ): string | null {
   let entries: fs.Dirent[];
   try {
@@ -275,7 +295,7 @@ function probeEntries(
     const name = path.join(at, entry.name);
     if (entry.isDirectory()) {
       fs.mkdirSync(path.join(scratch, name));
-      const failed = probeEntries(source, scratch, name);
+      const failed = cloneEntries(source, scratch, name, preserveDirectories);
       if (failed !== null) return failed;
     } else if (
       system().clonefile(
@@ -288,6 +308,16 @@ function probeEntries(
       return `its entry ${name} fails alone with errno ${code}`;
     }
   }
+  if (
+    preserveDirectories &&
+    system().copyfile(
+      ptr(cString(path.join(source, at))),
+      ptr(cString(path.join(scratch, at))),
+      null,
+      DIRECTORY_METADATA,
+    ) !== 0
+  )
+    return `its directory ${at || "."} could not preserve metadata (errno ${errno()})`;
   return null;
 }
 
@@ -869,19 +899,21 @@ async function main(argv: string[]): Promise<number> {
   return exec(command, environment, process.env.PATH ?? "");
 }
 
-for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => {
-    cleanUp();
-    process.exit(128 + os.constants.signals[signal]);
-  });
-}
+if (import.meta.main) {
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      cleanUp();
+      process.exit(128 + os.constants.signals[signal]);
+    });
+  }
 
-try {
-  process.exitCode = await main(process.argv.slice(2));
-} catch (error) {
-  cleanUp();
-  log(
-    `error: ${error instanceof HelperError || error instanceof ManifestError ? error.message : ((error as Error).stack ?? String(error))}`,
-  );
-  process.exitCode = 1;
+  try {
+    process.exitCode = await main(process.argv.slice(2));
+  } catch (error) {
+    cleanUp();
+    log(
+      `error: ${error instanceof HelperError || error instanceof ManifestError ? error.message : ((error as Error).stack ?? String(error))}`,
+    );
+    process.exitCode = 1;
+  }
 }
