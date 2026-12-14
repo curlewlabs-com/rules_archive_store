@@ -248,7 +248,11 @@ export function recoverDirectoryClone(
   destination: string,
   code: number,
 ): string | null {
-  const found = [source, path.dirname(destination), destination].map(kind);
+  const found = [
+    kind(source, true),
+    kind(path.dirname(destination), true),
+    kind(destination),
+  ];
   const state = `after it, the source is ${found[0]}, the destination's parent is ${found[1]} and the destination is ${found[2]}`;
   if (
     found[0] !== "a directory" ||
@@ -261,7 +265,12 @@ export function recoverDirectoryClone(
       // The caller owns this staging destination. Its normal cleanup and the
       // writable mount's reclaim marker cover a partial clone after a kill.
       fs.mkdirSync(destination);
-      const failure = cloneEntries(source, destination, "", true);
+      const failure = cloneEntries(
+        fs.realpathSync(source),
+        destination,
+        "",
+        true,
+      );
       return failure === null ? null : `${state}; ${failure}`;
     }
     return `${state}; ${probeEntries(source, destination)}`;
@@ -284,10 +293,10 @@ function probeEntries(source: string, destination: string): string {
   }
 }
 
-function kind(at: string): string {
+function kind(at: string, follow = false): string {
   let info: fs.Stats;
   try {
-    info = fs.lstatSync(at);
+    info = follow ? fs.statSync(at) : fs.lstatSync(at);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" ? "missing" : `unreadable (${code})`;
@@ -329,6 +338,10 @@ function cloneEntries(
   if (!preserveDirectories) return null;
   const sourceDirectory = path.join(source, at);
   const targetDirectory = path.join(scratch, at);
+  // A non-root clone inherits ownership from the destination the same way
+  // mkdir does. COPYFILE_STAT can change it to the source's group.
+  const inherited =
+    process.geteuid?.() === 0 ? null : fs.statSync(targetDirectory);
   if (
     system().copyfile(
       cString(sourceDirectory),
@@ -340,7 +353,16 @@ function cloneEntries(
     return `its directory ${at || "."} could not preserve metadata (errno ${errno()})`;
   // copyfile can succeed even if its mode or timestamp writes fail.
   const original = fs.statSync(sourceDirectory, { bigint: true });
-  const restored = fs.statSync(targetDirectory, { bigint: true });
+  let restored = fs.statSync(targetDirectory, { bigint: true });
+  if (
+    inherited !== null &&
+    (restored.uid !== BigInt(inherited.uid) ||
+      restored.gid !== BigInt(inherited.gid))
+  ) {
+    fs.chownSync(targetDirectory, inherited.uid, inherited.gid);
+    fs.chmodSync(targetDirectory, Number(original.mode) & 0o7777);
+    restored = fs.statSync(targetDirectory, { bigint: true });
+  }
   if (restored.mode !== original.mode || restored.mtimeNs !== original.mtimeNs)
     return `its directory ${at || "."} did not retain its mode and modification time`;
   return null;

@@ -504,6 +504,12 @@ class ArchiveTreeTest(unittest.TestCase):
         directory.mkdir(parents=True)
         (directory / "index.js").write_bytes(b"test")
         (source / "entry").symlink_to("nested/index.js")
+        alias = self.root / "alias"
+        alias.symlink_to(source.name)
+        inherited_gid = self.root.stat().st_gid
+        source_gid = next((gid for gid in os.getgroups() if gid != inherited_gid), None)
+        if source_gid is not None and os.geteuid() != 0:
+            os.chown(directory, -1, source_gid)
         directory.chmod(0o555)
         os.utime(directory, (_NOW, _NOW))
         destination = self.root / "result"
@@ -518,7 +524,7 @@ class ArchiveTreeTest(unittest.TestCase):
                     "process.argv[1], process.argv[2], 2);"
                     "if (result !== null) throw new Error(result);"
                 ),
-                str(source),
+                str(alias),
                 str(destination),
             ],
             cwd=HELPER.parent,
@@ -535,6 +541,8 @@ class ArchiveTreeTest(unittest.TestCase):
         )
         restored = (destination / "nested").stat()
         self.assertEqual(restored.st_mode, directory.stat().st_mode)
+        if os.geteuid() != 0:
+            self.assertEqual(restored.st_gid, inherited_gid)
         self.assertEqual(restored.st_mtime, _NOW)
         self.assertEqual(list(self.root.glob("result.probe.*")), [])
 
@@ -590,6 +598,7 @@ class ArchiveTreeTest(unittest.TestCase):
         )
         self.assertEqual(self._run("first", plain, ["true"]).returncode, 0)
         published = self._objects()
+        entries = self._entries()
         expansion = self.namespace / "objects" / self._object_of(c[1])
         (expansion / "lib" / "secret.js").chmod(0)
 
@@ -609,6 +618,8 @@ class ArchiveTreeTest(unittest.TestCase):
         )
         # Neither the failed tree's staging nor the probe's scratch is left.
         self.assertEqual(self._objects(), published)
+        self.assertEqual(self._entries(), entries)
+        self.assertFalse((self.root / "second" / "tree").is_symlink())
 
     def test_an_executable_outside_every_unit_is_refused(self) -> None:
         # Outside a unit the file is one a link reaches, or none the tree
