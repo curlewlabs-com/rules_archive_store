@@ -211,9 +211,7 @@ function errno(): number {
 // The fast path keeps the cost of a published tree miss to a single clone
 // call per unit. Its destination is private to this build or mount.
 function clone(source: string, destination: string): void {
-  if (
-    system().clonefile(ptr(cString(source)), ptr(cString(destination)), 0) !== 0
-  ) {
+  if (system().clonefile(cString(source), cString(destination), 0) !== 0) {
     const code = errno();
     const message = `clonefile ${source} -> ${destination} failed with errno ${code}`;
     const failure = recoverDirectoryClone(source, destination, code);
@@ -299,8 +297,8 @@ function cloneEntries(
       if (failed !== null) return failed;
     } else if (
       system().clonefile(
-        ptr(cString(path.join(source, name))),
-        ptr(cString(path.join(scratch, name))),
+        cString(path.join(source, name)),
+        cString(path.join(scratch, name)),
         CLONE_NOFOLLOW,
       ) !== 0
     ) {
@@ -308,16 +306,23 @@ function cloneEntries(
       return `its entry ${name} fails alone with errno ${code}`;
     }
   }
+  if (!preserveDirectories) return null;
+  const sourceDirectory = path.join(source, at);
+  const targetDirectory = path.join(scratch, at);
   if (
-    preserveDirectories &&
     system().copyfile(
-      ptr(cString(path.join(source, at))),
-      ptr(cString(path.join(scratch, at))),
+      cString(sourceDirectory),
+      cString(targetDirectory),
       null,
       DIRECTORY_METADATA,
     ) !== 0
   )
     return `its directory ${at || "."} could not preserve metadata (errno ${errno()})`;
+  // copyfile can succeed even if its mode or timestamp writes fail.
+  const original = fs.statSync(sourceDirectory, { bigint: true });
+  const restored = fs.statSync(targetDirectory, { bigint: true });
+  if (restored.mode !== original.mode || restored.mtimeNs !== original.mtimeNs)
+    return `its directory ${at || "."} did not retain its mode and modification time`;
   return null;
 }
 
@@ -342,7 +347,7 @@ function identity(): string {
 // owns most of a shared store's files.
 function touch(file: string): void {
   fs.closeSync(fs.openSync(file, "a"));
-  if (system().utimes(ptr(cString(file)), null) !== 0)
+  if (system().utimes(cString(file), null) !== 0)
     fail(`cannot touch ${file}: errno ${errno()}`);
 }
 
