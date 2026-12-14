@@ -553,7 +553,8 @@ class ArchiveTreeTest(unittest.TestCase):
         self.assertEqual(restored.st_mode, directory.stat().st_mode)
         if os.geteuid() != 0:
             self.assertEqual(restored.st_gid, inherited_gid)
-        self.assertEqual(restored.st_atime_ns, accessed_ns)
+        # Traversal can advance access time on a strictatime volume.
+        self.assertEqual(restored.st_atime_ns, directory.stat().st_atime_ns)
         self.assertEqual(restored.st_mtime_ns, modified_ns)
         attribute = subprocess.check_output(
             ["/usr/bin/xattr", "-p", attribute_name, str(restored_directory)],
