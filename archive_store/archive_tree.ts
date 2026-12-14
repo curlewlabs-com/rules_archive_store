@@ -202,6 +202,26 @@ function cString(value: string): Buffer {
   return Buffer.from(`${value}\0`);
 }
 
+// The FFI arguments keep each vector alive. Keeping the strings in the same
+// buffer also keeps the addresses held in the pointer table valid.
+function cVector(values: string[]): Buffer {
+  const strings = values.map(cString);
+  const pointerSize = BigUint64Array.BYTES_PER_ELEMENT;
+  const tableSize = (strings.length + 1) * pointerSize;
+  const size = strings.reduce(
+    (total, value) => total + value.length,
+    tableSize,
+  );
+  const vector = Buffer.alloc(size);
+  let offset = tableSize;
+  for (const [index, value] of strings.entries()) {
+    vector.writeBigUInt64LE(BigInt(ptr(vector, offset)), index * pointerSize);
+    value.copy(vector, offset);
+    offset += value.length;
+  }
+  return vector;
+}
+
 function errno(): number {
   const location = system().__error();
   if (location === null) fail("__error() gave no errno location");
@@ -780,20 +800,13 @@ function exec(
     if (found === undefined) fail(`${file} is not on PATH`);
     file = found;
   }
-  const strings = (values: string[]) => values.map(cString);
-  const pointers = (buffers: Buffer[]) => {
-    const array = new BigUint64Array(buffers.length + 1);
-    buffers.forEach((buffer, index) => (array[index] = BigInt(ptr(buffer))));
-    return array;
-  };
-  const argv = strings(command);
-  const envp = strings(
+  const argv = cVector(command);
+  const envp = cVector(
     Object.entries(environment).flatMap(([name, value]) =>
       value === undefined ? [] : [`${name}=${value}`],
     ),
   );
-  const path_ = cString(file);
-  system().execve(ptr(path_), ptr(pointers(argv)), ptr(pointers(envp)));
+  system().execve(cString(file), argv, envp);
   return fail(`cannot run ${file}: errno ${errno()}`);
 }
 

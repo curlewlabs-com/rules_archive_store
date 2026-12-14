@@ -21,7 +21,7 @@ _STORE = Path(__file__).parent.parent / "archive_store"
 # archive_mount.sh: sha256_of "$0" | cut -c1-16.
 _MOUNT_NAMESPACE = "04362c65eb199d8d"
 # archive_tree.ts: sha256 over its own bytes then the manifest's, first 16 hex.
-_TREE_NAMESPACE = "1463befbf1ae0b58"
+_TREE_NAMESPACE = "202553eecdd10cea"
 
 _MOVED = (
     "the store namespace moved: every consumer's store will rebuild cold. If that"

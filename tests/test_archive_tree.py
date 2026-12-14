@@ -521,6 +521,45 @@ class ArchiveTreeTest(unittest.TestCase):
         self.assertEqual(restored.st_mtime, _NOW)
         self.assertEqual(list(self.root.glob("result.probe.*")), [])
 
+    def test_refuses_recovery_if_a_directory_mtime_does_not_survive(self) -> None:
+        # A successful copyfile can leave the destination timestamp wrong.
+        # Induce that outcome on the actual cloned directory before readback.
+        source = self.root / "source"
+        source.mkdir()
+        (source / "index.js").write_bytes(b"test")
+        os.utime(source, (_NOW, _NOW))
+        destination = self.root / "result"
+        completed = subprocess.run(
+            [
+                self.bun,
+                "--no-install",
+                "-e",
+                (
+                    'import fs from "node:fs";'
+                    'import { recoverDirectoryClone } from "./archive_tree.ts";'
+                    "const [source, destination, shifted] = process.argv.slice(1);"
+                    "const stat = fs.statSync;"
+                    "fs.statSync = function (path, options) {"
+                    "  if (path === destination) fs.utimesSync(path, +shifted, +shifted);"
+                    "  return stat(path, options);"
+                    "};"
+                    "console.log(recoverDirectoryClone(source, destination, 2));"
+                ),
+                str(source),
+                str(destination),
+                str(_NOW + 0.125),
+            ],
+            cwd=HELPER.parent,
+            capture_output=True,
+            check=True,
+            timeout=INFINITE,
+        )
+        self.assertIn(
+            b"did not retain its mode and modification time", completed.stdout
+        )
+        self.assertEqual((destination / "index.js").read_bytes(), b"test")
+        self.assertEqual(destination.stat().st_mtime, _NOW + 0.125)
+
     def test_a_failed_unit_clone_names_what_it_found_and_the_entry_that_fails(
         self,
     ) -> None:
