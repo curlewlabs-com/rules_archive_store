@@ -240,7 +240,9 @@ tree, as `archive_mounts` does for archives.
   when cloned alone. If APFS reports a missing entry while the source directory
   and destination parent are present, the same walk can recover. It clones
   individual files and links into the caller's staging directory and restores
-  directory metadata before the caller publishes the completed clone.
+  directory permissions, timestamps, and extended attributes before the
+  caller publishes the completed clone. The staging tree inherits ownership
+  under the same privilege rules as the native clone.
 - **One builder at a time.** The first actions on an instance often want one
   tree at once, and each expanding every unit only to discard the tree cost
   every one of them the slowest build. So builders of one key, a tree's or a

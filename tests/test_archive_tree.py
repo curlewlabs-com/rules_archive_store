@@ -511,7 +511,8 @@ class ArchiveTreeTest(unittest.TestCase):
         if source_gid is not None and os.geteuid() != 0:
             os.chown(directory, -1, source_gid)
         directory.chmod(0o555)
-        os.utime(directory, (_NOW, _NOW))
+        modified_ns = int(_NOW) * 1_000_000_000 + 125_000_129
+        os.utime(directory, ns=(modified_ns, modified_ns))
         destination = self.root / "result"
         completed = subprocess.run(
             [
@@ -543,7 +544,7 @@ class ArchiveTreeTest(unittest.TestCase):
         self.assertEqual(restored.st_mode, directory.stat().st_mode)
         if os.geteuid() != 0:
             self.assertEqual(restored.st_gid, inherited_gid)
-        self.assertEqual(restored.st_mtime, _NOW)
+        self.assertEqual(restored.st_mtime_ns, modified_ns)
         self.assertEqual(list(self.root.glob("result.probe.*")), [])
 
     def test_refuses_recovery_if_a_directory_mtime_does_not_survive(self) -> None:

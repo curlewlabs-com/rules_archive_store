@@ -67,9 +67,12 @@ const LOCK_EX = 2;
 const LOCK_NB = 4;
 const ENOENT = 2;
 const EWOULDBLOCK = 35;
-// A directory clone keeps stat metadata and extended attributes. The entry
-// fallback has already populated directories when it restores their metadata.
-const DIRECTORY_METADATA = (1 << 1) | (1 << 2) | (1 << 18) | (1 << 19);
+// COPYFILE_XATTR and COPYFILE_NOFOLLOW from macOS <copyfile.h>. The
+// metadata copy must leave the ownership inherited when the directory was made.
+const DIRECTORY_XATTR = (1 << 2) | (1 << 18) | (1 << 19);
+const AT_FDCWD = -2;
+const AT_SYMLINK_NOFOLLOW = 0x0020;
+const NS_PER_SECOND = 1_000_000_000n;
 // clonefile(2)'s flag for cloning a link itself, from macOS's
 // <sys/clonefile.h>.
 const CLONE_NOFOLLOW = 1;
@@ -186,6 +189,10 @@ function openLibc() {
       returns: FFIType.i32,
     },
     utimes: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    utimensat: {
+      args: [FFIType.i32, FFIType.ptr, FFIType.ptr, FFIType.i32],
+      returns: FFIType.i32,
+    },
     flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     __error: { args: [], returns: FFIType.ptr },
   }).symbols;
@@ -338,34 +345,45 @@ function cloneEntries(
   if (!preserveDirectories) return null;
   const sourceDirectory = path.join(source, at);
   const targetDirectory = path.join(scratch, at);
-  // A non-root clone inherits ownership from the destination the same way
-  // mkdir does. COPYFILE_STAT can change it to the source's group.
-  const inherited =
-    process.geteuid?.() === 0 ? null : fs.statSync(targetDirectory);
+  const original = fs.statSync(sourceDirectory, { bigint: true });
   if (
     system().copyfile(
       cString(sourceDirectory),
       cString(targetDirectory),
       null,
-      DIRECTORY_METADATA,
+      DIRECTORY_XATTR,
     ) !== 0
   )
-    return `its directory ${at || "."} could not preserve metadata (errno ${errno()})`;
-  // copyfile can succeed even if its mode or timestamp writes fail.
-  const original = fs.statSync(sourceDirectory, { bigint: true });
-  let restored = fs.statSync(targetDirectory, { bigint: true });
-  if (
-    inherited !== null &&
-    (restored.uid !== BigInt(inherited.uid) ||
-      restored.gid !== BigInt(inherited.gid))
-  ) {
-    fs.chownSync(targetDirectory, inherited.uid, inherited.gid);
-    fs.chmodSync(targetDirectory, Number(original.mode) & 0o7777);
-    restored = fs.statSync(targetDirectory, { bigint: true });
-  }
+    return `its directory ${at || "."} could not preserve extended attributes (errno ${errno()})`;
+  if (process.geteuid?.() === 0)
+    fs.chownSync(targetDirectory, Number(original.uid), Number(original.gid));
+  fs.chmodSync(targetDirectory, Number(original.mode) & 0o7777);
+  if (!setDirectoryTimes(targetDirectory, original.atimeNs, original.mtimeNs))
+    return `its directory ${at || "."} could not preserve timestamps (errno ${errno()})`;
+  const restored = fs.statSync(targetDirectory, { bigint: true });
   if (restored.mode !== original.mode || restored.mtimeNs !== original.mtimeNs)
     return `its directory ${at || "."} did not retain its mode and modification time`;
   return null;
+}
+
+// Darwin's timespec holds two signed 64-bit fields. Bun's floating-point
+// utimes interface cannot preserve the nanoseconds of a directory clone.
+function setDirectoryTimes(
+  at: string,
+  accessed: bigint,
+  modified: bigint,
+): boolean {
+  const times = Buffer.alloc(32);
+  for (const [index, nanoseconds] of [accessed, modified].entries()) {
+    const fraction =
+      ((nanoseconds % NS_PER_SECOND) + NS_PER_SECOND) % NS_PER_SECOND;
+    const offset = index * 16;
+    times.writeBigInt64LE((nanoseconds - fraction) / NS_PER_SECOND, offset);
+    times.writeBigInt64LE(fraction, offset + 8);
+  }
+  return (
+    system().utimensat(AT_FDCWD, cString(at), times, AT_SYMLINK_NOFOLLOW) === 0
+  );
 }
 
 // This process as an evictor tells it apart: its PID and start time, as `ps`
