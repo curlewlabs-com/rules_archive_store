@@ -217,19 +217,36 @@ class ArchiveTreeTest(unittest.TestCase):
         [tree] = self._entries() - {self.a[1], self.b[1]}
         objects = self._objects()
 
+        mount_root = self.root / "separate mount"
+        # The shared store preserves the launcher PID and relies on execve to
+        # carry both inherited variables and the root it resolved for callers.
         second = self._action(
-            "second", manifest, ["cat", "tree/node_modules/a/index.js"]
+            "second",
+            manifest,
+            [
+                "sh",
+                "-c",
+                (
+                    'printf "%s\\n" "$TMPDIR" "$ARCHIVE_MOUNT_ROOT"; '
+                    'cat "$ARCHIVE_MOUNT_ROOT/tree/node_modules/a/index.js"'
+                ),
+            ],
+            "--root",
+            str(mount_root),
         )
         stdout, stderr = second.communicate(timeout=INFINITE)
         self.assertEqual(second.returncode, 0, stderr)
-        self.assertEqual(stdout, b"a\n")
+        self.assertEqual(
+            stdout.splitlines(),
+            [os.fsencode(self.root), os.fsencode(mount_root.resolve()), b"a"],
+        )
         self.assertIn(b"mounted published tree", stderr)
         self.assertEqual(self._objects(), objects)
         self.assertEqual(self._held_by(second.pid), {self._object_of(tree)})
         # A unit is a real directory inside the tree, never a link to its
         # expansion, since Bun resolves a package's dependencies from its
         # realpath.
-        unit = (self.root / "second/tree/node_modules/a").resolve()
+        unit = (mount_root / "tree/node_modules/a").resolve()
         self.assertTrue(
             unit.is_relative_to(self.namespace / "objects" / self._object_of(tree))
         )
