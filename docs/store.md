@@ -231,13 +231,18 @@ tree, as `archive_mounts` does for archives.
   reading no unit.
 - **One process on a miss.** It expands each unit the store lacks, checked,
   staged, confined and published as `archive_mount.sh` expands an archive. It
-  then clones each unit into a staging tree with one `clonefile(2)` of its
-  directory, makes the links, refusing one that leaves the tree, makes the tree
+  then clones each unit into a staging tree, makes the links, refusing one
+  that leaves the tree, makes the tree
   read-only and publishes it under its key by `symlink(2)`. A directory's clone
   returns one errno for its whole hierarchy, so a clone that fails says what it
   left: whether the source, the destination's parent and the destination
   exist, and, when they are as the call needed them, the first entry that fails
-  when cloned alone.
+  when cloned alone. If APFS reports a missing entry while the source directory
+  and destination parent are present, the same walk can recover. It clones
+  individual files and links into the caller's staging directory and restores
+  directory permissions, timestamps, and extended attributes before the
+  caller publishes the completed clone. The staging tree inherits ownership
+  under the same privilege rules as the native clone.
 - **One builder at a time.** The first actions on an instance often want one
   tree at once, and each expanding every unit only to discard the tree cost
   every one of them the slowest build. So builders of one key, a tree's or a
@@ -255,8 +260,8 @@ tree, as `archive_mounts` does for archives.
   was cloned from count twice while the store keeps the tree and those
   expansions: eviction comes earlier than the disk requires, never under a
   reader.
-- **Writable.** A reader that writes into its tree gets one `clonefile(2)` of
-  the whole tree, made writable, instead of the link. The clone is made beside
+- **Writable.** A reader that writes into its tree gets a clone of the whole
+  tree, made writable, instead of the link. The clone is made beside
   the mount and renamed onto it, under a marker the helper creates exclusively
   and never follows, which names the staging clone before it is made and its
   device and inode once it is. So a rerun of the action in a shared execution

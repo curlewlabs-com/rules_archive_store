@@ -217,19 +217,36 @@ class ArchiveTreeTest(unittest.TestCase):
         [tree] = self._entries() - {self.a[1], self.b[1]}
         objects = self._objects()
 
+        mount_root = self.root / "separate mount"
+        # The shared store preserves the launcher PID and relies on execve to
+        # carry both inherited variables and the root it resolved for callers.
         second = self._action(
-            "second", manifest, ["cat", "tree/node_modules/a/index.js"]
+            "second",
+            manifest,
+            [
+                "sh",
+                "-c",
+                (
+                    'printf "%s\\n" "$TMPDIR" "$ARCHIVE_MOUNT_ROOT"; '
+                    'cat "$ARCHIVE_MOUNT_ROOT/tree/node_modules/a/index.js"'
+                ),
+            ],
+            "--root",
+            str(mount_root),
         )
         stdout, stderr = second.communicate(timeout=INFINITE)
         self.assertEqual(second.returncode, 0, stderr)
-        self.assertEqual(stdout, b"a\n")
+        self.assertEqual(
+            stdout.splitlines(),
+            [os.fsencode(self.root), os.fsencode(mount_root.resolve()), b"a"],
+        )
         self.assertIn(b"mounted published tree", stderr)
         self.assertEqual(self._objects(), objects)
         self.assertEqual(self._held_by(second.pid), {self._object_of(tree)})
         # A unit is a real directory inside the tree, never a link to its
         # expansion, since Bun resolves a package's dependencies from its
         # realpath.
-        unit = (self.root / "second/tree/node_modules/a").resolve()
+        unit = (mount_root / "tree/node_modules/a").resolve()
         self.assertTrue(
             unit.is_relative_to(self.namespace / "objects" / self._object_of(tree))
         )
@@ -478,6 +495,113 @@ class ArchiveTreeTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"leaves its unit", result.stderr)
 
+    def test_recovers_a_failed_directory_clone_with_real_entry_clones(self) -> None:
+        # The hierarchy can fail while every entry is still cloneable.
+        # Recovery must keep links and directory metadata while filling the
+        # staging directory the caller will publish.
+        source = self.root / "source"
+        directory = source / "nested"
+        directory.mkdir(parents=True)
+        (directory / "index.js").write_bytes(b"test")
+        (source / "entry").symlink_to("nested/index.js")
+        alias = self.root / "alias"
+        alias.symlink_to(source.name)
+        inherited_gid = self.root.stat().st_gid
+        source_gid = next((gid for gid in os.getgroups() if gid != inherited_gid), None)
+        if source_gid is not None and os.geteuid() != 0:
+            os.chown(directory, -1, source_gid)
+        attribute_name = "org.example.archive-fixture"
+        attribute_value = "linked tree directory"
+        subprocess.run(
+            ["/usr/bin/xattr", "-w", attribute_name, attribute_value, str(directory)],
+            check=True,
+            timeout=INFINITE,
+        )
+        directory.chmod(0o555)
+        accessed_ns = int(_NOW) * 1_000_000_000 + 212_345_679
+        modified_ns = int(_NOW) * 1_000_000_000 + 125_000_129
+        os.utime(directory, ns=(accessed_ns, modified_ns))
+        destination = self.root / "result"
+        completed = subprocess.run(
+            [
+                self.bun,
+                "--no-install",
+                "-e",
+                (
+                    'import { recoverDirectoryClone } from "./archive_tree.ts";'
+                    "const result = recoverDirectoryClone("
+                    "process.argv[1], process.argv[2], 2);"
+                    "if (result !== null) throw new Error(result);"
+                ),
+                str(alias),
+                str(destination),
+            ],
+            cwd=HELPER.parent,
+            capture_output=True,
+            check=True,
+            timeout=INFINITE,
+        )
+        self.assertEqual(completed.stderr, b"")
+        restored_directory = destination / "nested"
+        restored = restored_directory.stat()
+        self.assertEqual((destination / "entry").readlink(), Path("nested/index.js"))
+        self.assertEqual((destination / "entry").read_bytes(), b"test")
+        self.assertNotEqual(
+            (source / "nested/index.js").stat().st_ino,
+            (destination / "nested/index.js").stat().st_ino,
+        )
+        self.assertEqual(restored.st_mode, directory.stat().st_mode)
+        if os.geteuid() != 0:
+            self.assertEqual(restored.st_gid, inherited_gid)
+        # Traversal can advance access time on a strictatime volume.
+        self.assertEqual(restored.st_atime_ns, directory.stat().st_atime_ns)
+        self.assertEqual(restored.st_mtime_ns, modified_ns)
+        attribute = subprocess.check_output(
+            ["/usr/bin/xattr", "-p", attribute_name, str(restored_directory)],
+            timeout=INFINITE,
+        )
+        self.assertEqual(attribute, attribute_value.encode("ascii") + b"\n")
+        self.assertEqual(list(self.root.glob("result.probe.*")), [])
+
+    def test_refuses_recovery_if_a_directory_mtime_does_not_survive(self) -> None:
+        # A successful copyfile can leave the destination timestamp wrong.
+        # Induce that outcome on the actual cloned directory before readback.
+        source = self.root / "source"
+        source.mkdir()
+        (source / "index.js").write_bytes(b"test")
+        os.utime(source, (_NOW, _NOW))
+        destination = self.root / "result"
+        completed = subprocess.run(
+            [
+                self.bun,
+                "--no-install",
+                "-e",
+                (
+                    'import fs from "node:fs";'
+                    'import { recoverDirectoryClone } from "./archive_tree.ts";'
+                    "const [source, destination, shifted] = process.argv.slice(1);"
+                    "const stat = fs.statSync;"
+                    "fs.statSync = function (path, options) {"
+                    "  if (path === destination) fs.utimesSync(path, +shifted, +shifted);"
+                    "  return stat(path, options);"
+                    "};"
+                    "console.log(recoverDirectoryClone(source, destination, 2));"
+                ),
+                str(source),
+                str(destination),
+                str(_NOW + 0.125),
+            ],
+            cwd=HELPER.parent,
+            capture_output=True,
+            check=True,
+            timeout=INFINITE,
+        )
+        self.assertIn(
+            b"did not retain its mode and modification time", completed.stdout
+        )
+        self.assertEqual((destination / "index.js").read_bytes(), b"test")
+        self.assertEqual(destination.stat().st_mtime, _NOW + 0.125)
+
     def test_a_failed_unit_clone_names_what_it_found_and_the_entry_that_fails(
         self,
     ) -> None:
@@ -491,6 +615,7 @@ class ArchiveTreeTest(unittest.TestCase):
         )
         self.assertEqual(self._run("first", plain, ["true"]).returncode, 0)
         published = self._objects()
+        entries = self._entries()
         expansion = self.namespace / "objects" / self._object_of(c[1])
         (expansion / "lib" / "secret.js").chmod(0)
 
@@ -510,6 +635,8 @@ class ArchiveTreeTest(unittest.TestCase):
         )
         # Neither the failed tree's staging nor the probe's scratch is left.
         self.assertEqual(self._objects(), published)
+        self.assertEqual(self._entries(), entries)
+        self.assertFalse((self.root / "second" / "tree").is_symlink())
 
     def test_an_executable_outside_every_unit_is_refused(self) -> None:
         # Outside a unit the file is one a link reaches, or none the tree
