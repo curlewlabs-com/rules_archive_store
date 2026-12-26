@@ -59,6 +59,12 @@ jobs:
               if not Path(sys.argv[1]).read_bytes().decode().startswith(prefix):
                   raise SystemExit(f"generated release notes must open with {notice}")
           PYTHON
+      # The lock comparison judges every host's results by digests that are
+      # the same on every host, so one host shows the refusal a release
+      # relies on.
+      - name: Tagged preparation refuses a stale lock
+        if: matrix.os == 'ubuntu-24.04'
+        run: python3 tests/check_release_lock.py
 
   lint:
     runs-on: ubuntu-24.04
