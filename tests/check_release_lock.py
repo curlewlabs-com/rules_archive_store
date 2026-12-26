@@ -8,9 +8,10 @@ preparation, with real Bazel, on a committed copy of HEAD made stale the way a
 dependency update leaves it: a module bump moves the registry file hashes, a
 host-independent extension result goes missing, a Bun pin update leaves another
 host's Bun result recorded under the old pin, and a Bazel update changes the
-lock format. One more case pins a registry file to bytes the registry does not
-serve, in an older format Bazel reads as empty, and requires the refreshed lock
-to be withheld rather than offered for commit.
+lock format; the first also carries a current result recorded for another host,
+which the repair must keep. One more case pins a registry file to bytes the
+registry does not serve, in an older format Bazel reads as empty, and requires
+the refreshed lock to be withheld rather than offered for commit.
 """
 
 import argparse
@@ -158,6 +159,7 @@ def refusal(
     repairable: bool,
     through_cli: bool = False,
     foreign: str | None = None,
+    kept: str | None = None,
 ) -> list[str]:
     """What a tagged preparation names when refusing the copy. A repairable
     staleness must only warn without a tag, and the refusal must leave a lock
@@ -182,6 +184,16 @@ def refusal(
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
+            if kept is not None:
+                # A current result recorded for another host, as a lock
+                # refreshed on another machine carries; the repair must keep
+                # it and the retry must accept it.
+                path = tree / "MODULE.bazel.lock"
+                lock = json.loads(path.read_text())
+                results = lock["moduleExtensions"][BUN_EXTENSION]
+                (host,) = results
+                results[kept] = results[host]
+                path.write_text(json.dumps(lock, indent=2) + "\n")
             stale(tree)
             if foreign is not None:
                 # Bazel refreshes this host's result and keeps the other
@@ -297,6 +309,13 @@ def refusal(
                         f"tagged preparation after {stale.__name__} refused "
                         "without writing the refreshed lock"
                     )
+                if kept is not None and kept not in json.loads(lock_path.read_text())[
+                    "moduleExtensions"
+                ].get(BUN_EXTENSION, {}):
+                    raise SystemExit(
+                        f"the repair after {stale.__name__} dropped the current "
+                        f"{kept} result"
+                    )
                 if foreign is not None and foreign in json.loads(lock_path.read_text())[
                     "moduleExtensions"
                 ].get(BUN_EXTENSION, {}):
@@ -346,6 +365,7 @@ def main() -> None:
             repairable=True,
             through_cli=stale is drop_registry_hash,
             foreign=FOREIGN_HOST if stale is change_bun_extension else None,
+            kept=FOREIGN_HOST if stale is drop_registry_hash else None,
         )
         if section not in sections:
             raise SystemExit(
