@@ -184,6 +184,7 @@ def refusal(
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
+            kept_result: object = None
             if kept is not None:
                 # A current result recorded for another host, as a lock
                 # refreshed on another machine carries; the repair must keep
@@ -192,7 +193,13 @@ def refusal(
                 lock = json.loads(path.read_text())
                 results = lock["moduleExtensions"][BUN_EXTENSION]
                 (host,) = results
-                results[kept] = results[host]
+                # Another host's archive has its own digest; a stand-in one
+                # tells this result apart from the host's own.
+                copied = json.loads(json.dumps(results[host]))
+                copied["generatedRepoSpecs"]["test_bun"]["attributes"]["sha256"] = (
+                    "f" * 64
+                )
+                results[kept] = kept_result = copied
                 path.write_text(json.dumps(lock, indent=2) + "\n")
             stale(tree)
             if foreign is not None:
@@ -309,12 +316,16 @@ def refusal(
                         f"tagged preparation after {stale.__name__} refused "
                         "without writing the refreshed lock"
                     )
-                if kept is not None and kept not in json.loads(lock_path.read_text())[
-                    "moduleExtensions"
-                ].get(BUN_EXTENSION, {}):
+                if (
+                    kept is not None
+                    and json.loads(lock_path.read_text())["moduleExtensions"]
+                    .get(BUN_EXTENSION, {})
+                    .get(kept)
+                    != kept_result
+                ):
                     raise SystemExit(
-                        f"the repair after {stale.__name__} dropped the current "
-                        f"{kept} result"
+                        f"the repair after {stale.__name__} did not keep the "
+                        f"current {kept} result as recorded"
                     )
                 if foreign is not None and foreign in json.loads(lock_path.read_text())[
                     "moduleExtensions"
