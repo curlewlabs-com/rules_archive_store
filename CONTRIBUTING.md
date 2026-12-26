@@ -45,6 +45,7 @@ python3 tools/check_typed_caller.py
 bun install --frozen-lockfile
 bun run typecheck
 bazel test //...
+python3 tests/check_release_lock.py
 ```
 
 mypy needs Python 3.14 and the type check needs Bun; `requirements-dev.txt`
@@ -76,7 +77,9 @@ python3 tools/refresh_toolchain.py
 which writes each host's Bun archive digest from the release's
 `SHASUMS256.txt` and the versions in the README. Run the same command after
 moving a pin by hand. `MODULE.bazel.lock` is not part of it: Bazel rewrites the
-host's entries on its next run.
+host's entries on its next run, and the
+[release preparation](docs/releases.md#prepare-a-candidate) drops other hosts'
+obsolete entries and refreshes the rest for the commit that sets the version.
 
 The type check's pins in `package.json` move with `bun add --dev --exact`,
 which rewrites `bun.lock`; keep `@types/bun` at the Bun release

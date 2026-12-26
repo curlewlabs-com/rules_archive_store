@@ -22,6 +22,8 @@ import sys
 import tarfile
 from pathlib import Path
 
+from release_lock import refresh_lock
+
 MODULE = "curlewlabs_rules_archive_store"
 REPOSITORY = "curlewlabs-com/rules_archive_store"
 
@@ -32,27 +34,27 @@ def main() -> int:
     parser.add_argument("--bazel", default="bazel")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    # The archive is HEAD, so uncommitted changes would be in neither it nor
-    # the evidence; Bazel's own lockfile refresh is the exception.
-    subprocess.run(
-        [
-            "git",
-            "diff",
-            "--exit-code",
-            "HEAD",
-            "--",
-            ".",
-            ":(exclude)MODULE.bazel.lock",
-        ],
-        cwd=root,
-        check=True,
-        stdout=sys.stderr,
-    )
+    # The lock check, the archive and source.json all take this one commit.
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True
+    ).strip()
+    # The archive is the commit, so uncommitted changes would be in neither it
+    # nor the evidence; Bazel's own lockfile refresh is the exception.
+    clean = [
+        "git",
+        "diff",
+        "--exit-code",
+        revision,
+        "--",
+        ".",
+        ":(top,exclude)MODULE.bazel.lock",
+    ]
+    subprocess.run(clean, cwd=root, check=True, stdout=sys.stderr)
+    command = [args.bazel, "--ignore_all_rc_files"]
     graph = json.loads(
         subprocess.check_output(
             [
-                args.bazel,
-                "--ignore_all_rc_files",
+                *command,
                 "mod",
                 "graph",
                 "--output=json",
@@ -76,15 +78,25 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    revision = subprocess.check_output(
+    refresh_lock(command, root, revision, bool(args.tag))
+    # The version came from the checkout, the archive comes from the commit.
+    # This catches a local run whose HEAD moved or tree got dirty by now, a
+    # branch switch or a stray edit; it says nothing about every instant in
+    # between, and need not: the run that ships an archive is the release
+    # workflow, on a fresh checkout of the tag that nothing edits.
+    head = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, text=True
     ).strip()
+    if head != revision:
+        raise SystemExit(f"HEAD moved from {revision} to {head} during preparation")
+    subprocess.run(clean, cwd=root, check=True, stdout=sys.stderr)
     prefix = f"rules_archive_store-{version}"
     output = root / "dist"
     output.mkdir(exist_ok=True)
     archive = output / f"{prefix}.tar.gz"
     source = subprocess.check_output(
-        ["git", "archive", "--format=tar", f"--prefix={prefix}/", "HEAD"], cwd=root
+        ["git", "archive", "--format=tar", f"--prefix={prefix}/", revision],
+        cwd=root,
     )
     release_note: bytes | None = None
     with (
